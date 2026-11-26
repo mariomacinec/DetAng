@@ -1,89 +1,132 @@
 import json
-import os
+import re
+import string
 import torch
-from transformers import AutoTokenizer, BertForTokenClassification
+import torch.nn.functional as F
+from transformers import AutoTokenizer, AutoModelForTokenClassification
 import config
 
-def load_model_and_tokenizer():
-    tokenizer = AutoTokenizer.from_pretrained(config.MODEL_SAVE_PATH)
-    model = BertForTokenClassification.from_pretrained(config.MODEL_SAVE_PATH)
-    model.eval()
-    return model, tokenizer
+# Set of interpunction to be ignored, change as you wish
+PUNCTUATION_SET = set(string.punctuation) | {"„", "“", "–", "—", "…"}
 
-def predict_sentences(sentences, model, tokenizer):
+def load_model_and_tokenizer():
+    print(f"Loading model from {config.MODEL_SAVE_PATH}...")
+    tokenizer = AutoTokenizer.from_pretrained(config.MODEL_SAVE_PATH)
+    model = AutoModelForTokenClassification.from_pretrained(config.MODEL_SAVE_PATH)
+    model.eval()
+    
+    # Load model on GPU if available, use CPU if not
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
+    print(f"Model loaded on {device}.")
+    return model, tokenizer, device
+
+def tokenize_clean_words(item):
+    """
+    Works with raw text (str), list of words,
+    or annotated dictionaries {"words": [...], "labels": [...]}
+    removes interpunction, so it wouldnt be mistakenly used as sepparate entries
+    """
+    if isinstance(item, dict) and "words" in item:
+        raw_words = item["words"]
+    elif isinstance(item, list):
+        raw_words = item
+    elif isinstance(item, str):
+        # splits sentence into words, removes interpunction (supports words like "e-shop")
+        raw_words = re.findall(r'\w+(?:-\w+)*', item)
+    else:
+        return [], ""
+
+    # filter out interpunction from weve set above
+    clean_words = []
+    for w in raw_words:
+        w_stripped = w.strip(string.punctuation + "„“–—…")
+        if w_stripped and w_stripped not in PUNCTUATION_SET:
+            clean_words.append(w_stripped)
+
+    display_sentence = " ".join(raw_words) if not isinstance(item, str) else item.strip()
+    return clean_words, display_sentence
+
+def predict_sentences(sentences, model, tokenizer, device, threshold=0.7):
+    # check for type of entry
+    if isinstance(sentences, (str, dict)):
+        sentences = [sentences]
+
     results = []
-    # Gets list of strings, returns a dictionary
-    for sentence in sentences:
-        words = sentence.strip().split()
+
+    for item in sentences:
+        words, display_sentence = tokenize_clean_words(item)
         if not words:
             continue
 
-        # Entry tokenization
         inputs = tokenizer(
             words,
             is_split_into_words=True,
             return_tensors="pt",
-            padding=True,
             truncation=True,
             max_length=config.MAX_LEN
-        )
+        ).to(device)
 
-        # Inference (calculation of predictions)
         with torch.no_grad():
             outputs = model(**inputs)
-            logits = outputs.logits  # Shape: [1, seq_len, num_labels]
-            predictions = torch.argmax(logits, dim=-1).squeeze(0).tolist()
+            probs = F.softmax(outputs.logits, dim=-1).squeeze(0)
 
-        # Mining tags back to words
         word_ids = inputs.word_ids(batch_index=0)
-        detected_anglicisms = []
-        previous_word_idx = None
+        word_has_anglicism = {}
 
+        # check subword tokens, compare if at least one crossed the threshold
         for idx, word_idx in enumerate(word_ids):
-            # Ignoring [CLS], [SEP], [PAD] and another subwords of the same word
-            if word_idx is not None and word_idx != previous_word_idx:
-                pred_label = predictions[idx]
-                if pred_label == 1:
-                    detected_anglicisms.append(words[word_idx])
-                previous_word_idx = word_idx
+            if word_idx is not None:
+                if word_idx not in word_has_anglicism:
+                    word_has_anglicism[word_idx] = False
+                
+                prob_anglicism = probs[idx][1].item()
+                if prob_anglicism >= threshold:
+                    word_has_anglicism[word_idx] = True
 
-        # Connecting the result for a sentence
-        has_anglicism = len(detected_anglicisms) > 0
+        # take all found anglicisms
+        detected_anglicisms = [
+            words[word_idx] 
+            for word_idx, is_ang in sorted(word_has_anglicism.items()) 
+            if is_ang
+        ]
 
         results.append({
-            "sentence": sentence.strip(),
-            "has_anglicism": has_anglicism,
-            "detected_words": list(set(detected_anglicisms)) # Unique found words
+            "sentence": display_sentence,
+            "clean_words": words,
+            "has_anglicism": len(detected_anglicisms) > 0,
+            "count": len(detected_anglicisms),
+            "detected_words": detected_anglicisms
         })
 
     return results
 
-def predict_from_file(file_path):
-    # Loads sentences from a text file
-    model, tokenizer = load_model_and_tokenizer()
-
-    with open(file_path, "r", encoding="utf-8") as f:
-        sentences = f.readlines()
-
-    predictions = predict_sentences(sentences, model, tokenizer)
-    return predictions
-
 if __name__ == "__main__":
-    test_file = "data/predict_text.txt"
-    output_json_path = "data/latest_predict_results.json"
+    # load model
+    model, tokenizer, device = load_model_and_tokenizer()
+    
+    print("\nZadaj vetu (alebo JSON riadok z datasetu) na analýzu. Pre ukončenie napíš 'exit'.")
+    while True:
+        user_input = input("\n> ").strip()
+        if user_input.lower() in {"exit", "quit", "q"}:
+            break
+        if not user_input:
+            continue
 
-    results = predict_from_file(test_file)
+        # check for .json
+        if user_input.startswith("{") and user_input.endswith("}"):
+            try:
+                parsed_input = json.loads(user_input)
+            except json.JSONDecodeError:
+                parsed_input = user_input
+        else:
+            parsed_input = user_input
 
-    os.makedirs(os.path.dirname(output_json_path), exist_ok=True)
-    with open(output_json_path, "w", encoding="utf-8") as f:
-        json.dump(results, f, ensure_ascii=False, indent=2)
-
-    print("\nPredictions")
-    for res in results:
-        status = "Has anglicism." if res["has_anglicism"] else "No anglicism."
-        print(f"\nSentence: {res['sentence']}")
-        print(f"Result: {status}")
-        if res["has_anglicism"]:
-            print(f"Detected words: {', '.join(res['detected_words'])}")
-
-    print(f"\nResults saved to: {output_json_path}")
+        results = predict_sentences(parsed_input, model, tokenizer, device, threshold=0.7)
+        
+        for res in results:
+            status = f"Has {res['count']} anglicism(s)." if res["has_anglicism"] else "No anglicism."
+            print(f"Sentence: {res['sentence']}")
+            print(f"Result:   {status}")
+            if res["has_anglicism"]:
+                print(f"Detected: {', '.join(res['detected_words'])}")
